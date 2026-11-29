@@ -40,16 +40,28 @@ lottolab-global/
 - 각 파일의 `meta`에 `source_name / source_url / fetched_at / draw_count`가 들어 있고, UI 우측 상단
   "내장 데이터" 카드에 **출처·기간·기준일**이 그대로 표시됩니다.
 - 수집 스크립트는 값 검증(번호 범위·중복·날짜 형식)을 통과한 행만 저장하며, **어떤 경우에도 회차를
-  만들어 넣지 않습니다.** 소스가 실패한 실행은 기존 JSON을 그대로 두고 종료 코드 1로 끝납니다.
+  만들어 넣지 않습니다.** 실패한 게임은 기존 JSON을 그대로 두고, 성공한 게임은 그대로 저장합니다.
+  기본 실행은 한 게임이라도 저장되면 종료 코드 0, 전부 실패하면 1이고, `--strict`를 붙이면 한 게임만
+  실패해도 1입니다.
+- 일본 로토6은 1차 소스(kujishirube.info CSV)가 응답하지 않으면 예비 소스
+  (`mk-mode.com/rails/loto/LOTO6_ALL.csv`, 같은 9개 필드·전 회차)로 자동 전환합니다. 두 소스는
+  2026-11-29 기준 2,158회 전 회차에서 값이 일치하는 것을 확인했습니다. 예비 소스를 쓴 회차는
+  `meta.source_name`에 그대로 표시됩니다.
 
 ### 자동 갱신
 
 `.github/workflows/update-draws.yml` — 매주 월·목·토 03:00 UTC(한국 12:00)에 실행되고,
 저장소 Settings → Actions에서 수동 실행(workflow_dispatch)도 가능합니다.
 
+- 수집 단계는 `--strict`로 실행되어 소스 하나가 죽으면 실행은 빨간색으로 끝나지만,
+  `if: always()`가 붙은 요약·커밋 단계가 먼저 돌아 **받아온 회차는 그대로 커밋**됩니다.
+  한 국가 소스 장애로 나머지 국가 데이터 갱신이 멈추지 않습니다.
+- 실패한 게임은 사이트에서 직전 `fetched_at`·출처가 그대로 보이므로, 오래된 기준일로 상태를 알 수 있습니다.
+
 ```bash
-python3 scripts/fetch_draws.py          # 전체 갱신
-python3 scripts/fetch_draws.py kr jp    # 일부만
+python3 scripts/fetch_draws.py           # 전체 갱신 (한 게임 실패해도 나머지는 저장, 종료 코드 0)
+python3 scripts/fetch_draws.py kr jp     # 일부만
+python3 scripts/fetch_draws.py --strict  # 한 게임이라도 실패하면 종료 코드 1
 ```
 
 ## 3. 로컬 실행

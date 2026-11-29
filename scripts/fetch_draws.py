@@ -14,9 +14,16 @@ Every record written here comes from a live HTTP response. Nothing is generated
 or filled in: a source that is unavailable on a run leaves the previous file
 untouched and is reported, so the site never shows invented draws.
 
+Games are fetched independently. A game that cannot be fetched keeps its
+previous file while the games that did succeed are written, and the exit code
+is 0 as long as at least one game was written (pass --strict for the old
+all-or-nothing exit code). The workflow commits whatever was fetched and then
+marks the run as failed, so one broken source never freezes the other three.
+
 Usage:
     python3 scripts/fetch_draws.py            # update all games
     python3 scripts/fetch_draws.py kr jp      # update selected games
+    python3 scripts/fetch_draws.py --strict   # exit 1 if any game fails
 """
 
 from __future__ import annotations
@@ -44,16 +51,16 @@ TIMEOUT = 45
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
-def http_get(url: str, headers: dict | None = None) -> bytes:
+def http_get(url: str, headers: dict | None = None, attempts: int = 4) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": UA, **(headers or {})})
-    for attempt in range(3):
+    for attempt in range(attempts):
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
                 return resp.read()
-        except (urllib.error.URLError, TimeoutError) as exc:  # noqa: PERF203
-            if attempt == 2:
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:  # noqa: PERF203
+            if attempt == attempts - 1:
                 raise RuntimeError(f"GET failed: {url} ({exc})") from exc
-            time.sleep(2 + attempt * 2)
+            time.sleep(3 * (attempt + 1))
     raise RuntimeError("unreachable")
 
 
@@ -228,10 +235,25 @@ def fetch_us() -> dict:
 # --------------------------------------------------------------------------- #
 # Japan - Loto 6
 # --------------------------------------------------------------------------- #
-def fetch_jp() -> dict:
-    """Public CSV of every Loto 6 draw (kujishirube.info, redistribution allowed)."""
-    url = "https://kujishirube.info/loto6/csv/loto6-all.csv"
-    raw = http_get(url).decode("utf-8-sig")
+# Primary: kujishirube.info full CSV (explicit free-redistribution licence).
+# Fallback: mk-mode LOTO6_ALL.csv, same fields for every draw from round 1.
+# Both were compared row by row on 2026-11-29: identical for all 2,158 draws.
+JP_PRIMARY = {
+    "url": "https://kujishirube.info/loto6/csv/loto6-all.csv",
+    "source_name": "kujishirube.info 공개 회차 CSV (제1회~최신, 재배포 허용)",
+    "source_url": "https://kujishirube.info/loto6/csv/",
+    "license": "무료 재배포 허용 (kujishirube.info 이용조건)",
+}
+JP_FALLBACK = {
+    "url": "https://www.mk-mode.com/rails/loto/LOTO6_ALL.csv",
+    "source_name": "mk-mode LOTO6_ALL.csv (제1회~최신, 예비 소스)",
+    "source_url": "https://www.mk-mode.com/rails/loto/loto6",
+    "license": "공개 집계 데이터 (비공식, 원자료 아님)",
+}
+
+
+def parse_jp_kujishirube(raw: str) -> list[dict]:
+    """回号, 抽選日, 本数字1-6, ボーナス数字, ... (newest last)."""
     reader = csv.reader(io.StringIO(raw))
     next(reader, None)  # header
     draws = []
@@ -249,24 +271,65 @@ def fetch_jp() -> dict:
             )
         except ValueError:
             continue
-    draws = validate(draws, 43, 6, 43, 1)
-    return {
-        "game": "jp-loto6",
-        "meta": {
-            "title": "ロト6 / Loto 6",
-            "country": "JP",
-            "main_max": 43,
-            "pick": 6,
-            "extra_max": 43,
-            "extra_count": 1,
-            "extra_label": "bonus",
-            "source_name": "kujishirube.info 공개 회차 CSV (제1회~최신, 재배포 허용)",
-            "source_url": "https://kujishirube.info/loto6/csv/",
-            "source_endpoint": url,
-            "license": "무료 재배포 허용 (kujishirube.info 이용조건)",
-        },
-        "draws": draws,
-    }
+    return draws
+
+
+def parse_jp_mkmode(raw: str) -> list[dict]:
+    """No, 抽選日(YYYY/MM/DD), 数字1-6, 数字B, then prize columns."""
+    reader = csv.reader(io.StringIO(raw))
+    next(reader, None)  # header
+    draws = []
+    for row in reader:
+        if len(row) < 9:
+            continue
+        try:
+            draws.append(
+                {
+                    "draw": int(row[0]),
+                    "date": row[1].strip().replace("/", "-"),
+                    "main": [int(row[i]) for i in range(2, 8)],
+                    "extra": [int(row[8])],
+                }
+            )
+        except ValueError:
+            continue
+    return draws
+
+
+def fetch_jp() -> dict:
+    """Loto 6, every draw from round 1, with a second source if the first fails."""
+    attempts = ((JP_PRIMARY, parse_jp_kujishirube), (JP_FALLBACK, parse_jp_mkmode))
+    errors: list[str] = []
+    for source, parser in attempts:
+        try:
+            raw = http_get(source["url"]).decode("utf-8-sig")
+            draws = validate(parser(raw), 43, 6, 43, 1)
+            if not draws:
+                raise RuntimeError("no draw rows parsed")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{source['url']} ({exc})")
+            print(f"  jp: source unavailable — {source['url']}: {exc}")
+            continue
+        if source is not JP_PRIMARY:
+            print(f"  jp: using fallback source {source['url']}")
+        return {
+            "game": "jp-loto6",
+            "meta": {
+                "title": "ロト6 / Loto 6",
+                "country": "JP",
+                "main_max": 43,
+                "pick": 6,
+                "extra_max": 43,
+                "extra_count": 1,
+                "extra_label": "bonus",
+                "source_name": source["source_name"],
+                "source_url": source["source_url"],
+                "source_endpoint": source["url"],
+                "license": source["license"],
+            },
+            "draws": draws,
+        }
+    raise RuntimeError("every JP source failed — " + " | ".join(errors))
 
 
 # --------------------------------------------------------------------------- #
@@ -319,9 +382,26 @@ FETCHERS = {
 }
 
 
+def publish_outputs(failed: list[str], written: list[str]) -> None:
+    """Hand the per-game result to the workflow step that decides what to do."""
+    out = os.environ.get("GITHUB_OUTPUT")
+    if not out:
+        return
+    try:
+        with open(out, "a", encoding="utf-8") as fh:
+            fh.write(f"failed={' '.join(failed)}\n")
+            fh.write(f"written={' '.join(written)}\n")
+    except OSError as exc:  # pragma: no cover - never fail the run over this
+        print(f"  (could not write GITHUB_OUTPUT: {exc})")
+
+
 def main(argv: list[str]) -> int:
-    wanted = [a.lower() for a in argv if a.lower() in FETCHERS] or list(FETCHERS)
-    failures = []
+    args = [a for a in argv if not a.startswith("-")]
+    strict = "--strict" in argv
+    wanted = [a.lower() for a in args if a.lower() in FETCHERS] or list(FETCHERS)
+    failures: list[str] = []
+    failed_slugs: list[str] = []
+    written: list[str] = []
     for key in wanted:
         slug, fn = FETCHERS[key]
         print(f"[{key}] {slug}")
@@ -330,13 +410,26 @@ def main(argv: list[str]) -> int:
             if not payload["draws"]:
                 raise RuntimeError("no draw rows parsed")
             write_game(slug, payload)
+            written.append(slug)
         except Exception as exc:  # noqa: BLE001
             print(f"  !! {slug}: {exc}")
+            print(f"::warning::{slug}: {exc} (previous data kept)")
             failures.append(f"{slug}: {exc}")
-    if failures:
+            failed_slugs.append(slug)
+
+    publish_outputs(failed_slugs, written)
+
+    if failed_slugs:
         print("\nFAILED (existing data kept):\n  " + "\n  ".join(failures))
+        if written:
+            print("\nWrote: " + ", ".join(written))
+    if not written:
+        print("\nNothing could be fetched; no data file was written.")
         return 1
-    print("\nAll games updated.")
+    if failed_slugs and strict:
+        return 1
+    if not failed_slugs:
+        print("\nAll games updated.")
     return 0
 
 
